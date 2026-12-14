@@ -4,14 +4,10 @@
 SceneBaker turns OpenStreetMap buildings, roads, water, and vegetation into
 3D meshes with radio materials. No Blender setup is required.
 
-**`scenebaker.load_scene()` supports Sionna RT 2.2.1** (`sionna-rt==2.2.1`).
-Compatibility with other RT versions is unverified.
-The standalone XML/PLY exporter works without Sionna RT.
-
 ## Quick start
 
-Use Python 3.10+ in a fresh environment. The editable install includes
-the pinned Sionna RT package and `rasterio` for WorldCover.
+**Python 3.10+ · [Sionna RT 2.1.0–2.2.1](docs/usage.md#sionna-rt-compatibility).**
+The editable install includes Sionna RT and `rasterio` for WorldCover.
 
 ```bash
 git clone https://github.com/hslyu/sionna-scene-baker.git
@@ -86,6 +82,17 @@ python build_sionna_scene.py 37.507 37.513 127.098 127.108 --out-dir data/jamsil
 See the [usage guide](docs/usage.md) for offline builds, Overpass errors,
 terrain settings, and material rules. Explore the [Python implementation](src/)
 or the [Blender reference tools](blender/).
+
+## Sionna RT compatibility
+
+| Tested `sionna-rt` releases | Result |
+| --- | --- |
+| **2.1.0, 2.2.0, 2.2.1** | **Supported.** Flat ground, terrain, OSM materials, and WorldCover all passed. |
+| 1.2.0–2.0.1 | Flat ground and terrain passed. Tagged asphalt fails to load with OSM materials or WorldCover. |
+| 1.0.0–1.1.0 | Scene loading failed on material colors. |
+
+The [test conditions and version list](docs/usage.md#sionna-rt-compatibility)
+cover all 12 stable standalone RT releases through 2.2.1.
 
 ## Map data
 

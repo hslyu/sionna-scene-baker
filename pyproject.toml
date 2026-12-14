@@ -14,7 +14,7 @@ dependencies = [
     "requests",
     "mapbox-earcut",
     "shapely",
-    "sionna-rt==2.2.1",
+    "sionna-rt>=2.1.0,<=2.2.1",
     "rasterio",
 ]
 

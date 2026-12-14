@@ -8,7 +8,7 @@ Run the installer from the repository root in a fresh Python 3.10+ environment.
 python -m pip install -e .
 ```
 
-This installs SceneBaker, Sionna RT 2.2.1, and Rasterio. The editable install
+This installs SceneBaker, Sionna RT 2.1.0–2.2.1, and Rasterio. The editable install
 points to this checkout, so keep it in place. Scripts and notebooks can import
 `scenebaker` from any folder when they use the same Python environment.
 
@@ -19,6 +19,28 @@ dependencies and Sionna RT, but leaves out Rasterio and SceneBaker itself.
 
 If CPU rendering aborts during JIT compilation with an older LLVM, try LLVM 20.
 Set `DRJIT_LIBLLVM_PATH` to its shared library if multiple versions coexist.
+
+## Sionna RT compatibility
+
+SceneBaker requires `sionna-rt>=2.1.0,<=2.2.1` for the full Python API.
+The standalone XML/PLY exporter runs without Sionna RT. To select a specific
+supported version, use `python -m pip install -e . "sionna-rt==2.1.0"`.
+
+We tested each stable [standalone RT release](https://pypi.org/project/sionna-rt/#history)
+through 2.2.1 in a separate Linux environment with Python 3.12 and the LLVM
+CPU backend. For older releases, we relaxed the package version constraint
+in a temporary copy and kept the scene generation code unchanged.
+
+| Tested releases | Results |
+| --- | --- |
+| 2.1.0, 2.2.0, 2.2.1 | All tested modes passed, including terrain combined with WorldCover in Tysons. |
+| 1.2.0, 1.2.1, 1.2.2, 2.0.0, 2.0.1 | Flat and terrain scenes passed with default materials. The ITU material `asphalt_concrete` was unavailable. |
+| 1.0.0, 1.0.1, 1.0.2, 1.1.0 | Mitsuba returned a texture for an XML color that the RT material loader expected to read as RGB components. |
+
+The checks used cached Austin and Jamsil maps, local elevation tiles and a
+local WorldCover raster. They covered scene loading, bounds, ground and roof
+height queries, occupancy, and a 10 m line-of-sight path on the flat Austin
+scene. Both `osm_materials=True` and WorldCover can select the asphalt profile.
 
 ## Load a Scene
 

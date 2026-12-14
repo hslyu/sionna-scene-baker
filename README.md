@@ -4,10 +4,14 @@
 SceneBaker turns OpenStreetMap buildings, roads, water, and vegetation into
 3D meshes with radio materials. No Blender setup is required.
 
+**`scenebaker.load_scene()` supports Sionna RT 2.2.1** (`sionna-rt==2.2.1`).
+Compatibility with other RT versions is unverified.
+The standalone XML/PLY exporter works without Sionna RT.
+
 ## Quick start
 
 Use Python 3.10+ in a fresh environment. The editable install includes
-Sionna RT 2.2.1 and `rasterio` for WorldCover.
+the pinned Sionna RT package and `rasterio` for WorldCover.
 
 ```bash
 git clone https://github.com/hslyu/sionna-scene-baker.git

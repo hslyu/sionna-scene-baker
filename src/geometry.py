@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .materials import LAND_COVER, Material, material_for_mesh, material_for_tags
 from .osm_reader import OsmData, Relation, Way, parse_meters
 from .projection import LocalProjection
 from .terrain import TerrainModel
@@ -26,9 +27,13 @@ except ImportError:  # pragma: no cover
 Point2 = tuple[float, float]
 Point3 = tuple[float, float, float]
 Face = tuple[int, int, int]
-RoadCutout = tuple[Point2, Point2, float, tuple[float, float, float, float]]
+Bounds = tuple[float, float, float, float]
+RoadCutout = tuple[Point2, Point2, float, Bounds]
 
+ROAD_CLEARANCE = 0.01  # Avoid coplanar faces without a visible gap.
 ROAD_WIDTHS = {
+    "motorway": 12.0,
+    "motorway_link": 6.0,
     "primary": 12.0,
     "primary_link": 8.0,
     "trunk": 12.0,
@@ -53,6 +58,8 @@ ROAD_WIDTHS = {
 }
 
 ROAD_GROUPS = {
+    "motorway": "roads_motorway",
+    "motorway_link": "roads_motorway",
     "primary": "roads_primary",
     "primary_link": "roads_primary",
     "trunk": "roads_trunk",
@@ -77,6 +84,7 @@ ROAD_GROUPS = {
 }
 
 ROAD_GROUP_PRIORITY = (
+    "roads_motorway",
     "roads_trunk",
     "roads_primary",
     "roads_secondary",
@@ -103,6 +111,7 @@ class Mesh:
     name: str
     vertices: list[Point3] = field(default_factory=list)
     faces: list[Face] = field(default_factory=list)
+    material: Material | None = None
     _vertex_index: dict[tuple[int, int, int], int] = field(default_factory=dict, init=False)
 
     def add_vertex(self, point: Point3) -> int:
@@ -129,12 +138,27 @@ def vertex_key(point: Point3) -> tuple[int, int, int]:
     return tuple(round(coord * 1_000_000) for coord in point)
 
 
+def material_mesh(meshes: dict[str, Mesh], name: str, material: Material) -> Mesh:
+    key = name + material.suffix
+    if key not in meshes:
+        meshes[key] = Mesh(key, material=material)
+    return meshes[key]
+
+
+def feature_mesh(meshes: dict[str, Mesh], name: str, tags: dict[str, str] | None) -> Mesh:
+    if tags is not None:
+        return material_mesh(meshes, name, material_for_tags(material_for_mesh(name), tags))
+    if name not in meshes:
+        meshes[name] = Mesh(name)
+    return meshes[name]
+
+
 def build_scene_meshes(
     osm: OsmData,
     projection: LocalProjection,
     *,
     ground_z: float = -0.8,
-    road_z: float = 0.3,
+    road_z: float | None = None,
     area_z: float = 0.0,
     water_z: float = 0.2,
     vegetation_z: float = 0.0,
@@ -142,155 +166,117 @@ def build_scene_meshes(
     min_ground_half_width: float = 700.0,
     terrain: TerrainModel | None = None,
     terrain_grid_size: int = 96,
+    osm_materials: bool = False,
+    ground_cover: np.ndarray | None = None,
 ) -> dict[str, Mesh]:
-    meshes = {
-        "map_osm_buildings-wall": Mesh("map_osm_buildings-wall"),
-        "map_osm_buildings-roof": Mesh("map_osm_buildings-roof"),
-        "map_osm_water": Mesh("map_osm_water"),
-        "map_osm_forest": Mesh("map_osm_forest"),
-        "map_osm_vegetation": Mesh("map_osm_vegetation"),
-        "map_osm_areas_pedestrian": Mesh("map_osm_areas_pedestrian"),
-        "map_osm_areas_park": Mesh("map_osm_areas_park"),
-        "map_osm_areas_steps": Mesh("map_osm_areas_steps"),
-        "Plane": Mesh("Plane"),
-    }
-    for group in set(ROAD_GROUPS.values()):
-        meshes[f"map_osm_{group}"] = Mesh(f"map_osm_{group}")
-
+    meshes = {"Plane": Mesh("Plane")}
     clip_bounds = osm_clip_bounds(osm, projection)
     ground_bounds = ground_square_bounds(osm, projection, min_ground_half_width)
-    road_max_segment_length = None
-    if terrain is not None:
-        road_max_segment_length = terrain_aligned_max_edge(ground_bounds, terrain_grid_size)
-    road_cutouts = road_cutout_segments(osm, projection)
+    road_cutouts = [
+        segment for segment in road_cutout_segments(osm, projection)
+        if bounds_overlap(segment[3], clip_bounds)
+    ]
     parent_part_base_heights = building_part_base_heights(osm, projection)
     building_way_ids: set[str] = set()
     road_lines: dict[str, list[tuple[list[Point2], float, bool]]] = {}
+
+    def add_area(kind, tags, polygon, holes=None, top_z=None):
+        if kind == "building":
+            add_building(meshes, polygon, tags, holes, top_z, terrain, osm_materials)
+            return
+        mesh = feature_mesh(meshes, f"map_osm_{kind}", tags if osm_materials else None)
+        if kind in {"forest", "vegetation", "areas_park"}:
+            clipped = clip_polygon_to_bounds(polygon, clip_bounds)
+            if len(clipped) < 3:
+                return
+            kept_holes = [
+                ring for ring in map(clean_ring, holes or [])
+                if len(ring) >= 3 and all(point_in_bounds(p, clip_bounds) for p in ring)
+            ]
+            if kind == "areas_park":
+                add_park_area_polygon(
+                    mesh, clipped, area_z, road_cutouts, kept_holes, terrain, ground_bounds, terrain_grid_size,
+                )
+                return
+            kept_holes.extend(road_cutout_holes(clipped, road_cutouts))
+            if terrain is None:
+                add_vegetation_polygon(mesh, clipped, vegetation_z, vegetation_height, kept_holes)
+            else:
+                add_draped_vegetation_polygon(
+                    mesh, clipped, vegetation_z, vegetation_height, kept_holes, terrain, ground_bounds, terrain_grid_size,
+                )
+        else:
+            add_flat_polygon(mesh, polygon, water_z if kind == "water" else area_z, holes, terrain)
+
     for relation in osm.relations:
-        relation_polygons = relation_polygons_with_holes(osm, relation, projection)
-        if is_building(relation.tags):
-            for polygon, holes in relation_polygons:
-                add_building(meshes, polygon, relation.tags, holes, terrain=terrain)
+        kind = _area_kind(relation.tags)
+        if kind is None:
+            continue
+        if kind == "building":
             building_way_ids.update(
                 member.ref for member in relation.members
                 if member.member_type == "way" and member.role in {"outer", "outline", ""}
             )
-        elif is_water(relation.tags):
-            for polygon, holes in relation_polygons:
-                add_flat_polygon(meshes["map_osm_water"], polygon, water_z, holes, terrain)
-        elif is_forest(relation.tags):
-            for polygon, holes in relation_polygons:
-                add_clipped_vegetation_polygon(
-                    meshes["map_osm_forest"],
-                    polygon,
-                    vegetation_z,
-                    vegetation_height,
-                    clip_bounds,
-                    holes,
-                    terrain,
-                    ground_bounds,
-                    terrain_grid_size,
-                    road_cutouts,
-                )
-        elif is_vegetation(relation.tags):
-            for polygon, holes in relation_polygons:
-                add_clipped_vegetation_polygon(
-                    meshes["map_osm_vegetation"],
-                    polygon,
-                    vegetation_z,
-                    vegetation_height,
-                    clip_bounds,
-                    holes,
-                    terrain,
-                    ground_bounds,
-                    terrain_grid_size,
-                    road_cutouts,
-                )
-        elif is_park_area(relation.tags):
-            for polygon, holes in relation_polygons:
-                add_clipped_park_area_polygon(
-                    meshes["map_osm_areas_park"],
-                    polygon,
-                    area_z,
-                    clip_bounds,
-                    road_cutouts,
-                    holes,
-                    terrain,
-                    ground_bounds,
-                    terrain_grid_size,
-                )
-        elif is_pedestrian_area_tags(relation.tags):
-            target = "map_osm_areas_steps" if relation.tags.get("highway") == "steps" else "map_osm_areas_pedestrian"
-            for polygon, holes in relation_polygons:
-                add_flat_polygon(meshes[target], polygon, area_z, holes, terrain=terrain)
+        for polygon, holes in relation_polygons_with_holes(osm, relation, projection):
+            add_area(kind, relation.tags, polygon, holes)
 
     for way in osm.ways.values():
+        kind = _area_kind(way.tags, way.way_id in building_way_ids) if way.is_closed else None
+        road = ROAD_GROUPS.get(way.tags.get("highway"))
+        if not kind and not road:
+            continue
         points = way_points(osm, way, projection)
         if len(points) < 2:
             continue
+        if kind:
+            top_z = None
+            if kind == "building" and building_base_height(way.tags) == 0.0:
+                top_z = parent_part_base_heights.get(way.way_id)
+            add_area(kind, way.tags, clean_ring(points), top_z=top_z)
+            continue
 
-        if is_building(way.tags) and way.is_closed and way.way_id not in building_way_ids:
-            top_z = parent_part_base_heights.get(way.way_id) if building_base_height(way.tags) == 0.0 else None
-            add_building(meshes, clean_ring(points), way.tags, top_z=top_z, terrain=terrain)
-        elif is_water(way.tags) and way.is_closed:
-            add_flat_polygon(meshes["map_osm_water"], clean_ring(points), water_z, terrain=terrain)
-        elif is_forest(way.tags) and way.is_closed:
-            add_clipped_vegetation_polygon(
-                meshes["map_osm_forest"],
-                clean_ring(points),
-                vegetation_z,
-                vegetation_height,
-                clip_bounds,
-                terrain=terrain,
-                grid_bounds=ground_bounds,
-                grid_size=terrain_grid_size,
-                road_cutouts=road_cutouts,
-            )
-        elif is_vegetation(way.tags) and way.is_closed:
-            add_clipped_vegetation_polygon(
-                meshes["map_osm_vegetation"],
-                clean_ring(points),
-                vegetation_z,
-                vegetation_height,
-                clip_bounds,
-                terrain=terrain,
-                grid_bounds=ground_bounds,
-                grid_size=terrain_grid_size,
-                road_cutouts=road_cutouts,
-            )
-        elif is_park_area(way.tags) and way.is_closed:
-            add_clipped_park_area_polygon(
-                meshes["map_osm_areas_park"],
-                clean_ring(points),
-                area_z,
-                clip_bounds,
-                road_cutouts,
-                terrain=terrain,
-                grid_bounds=ground_bounds,
-                grid_size=terrain_grid_size,
-            )
-        elif is_pedestrian_area(way):
-            target = "map_osm_areas_steps" if way.tags.get("highway") == "steps" else "map_osm_areas_pedestrian"
-            add_flat_polygon(meshes[target], clean_ring(points), area_z, terrain=terrain)
-        elif way.tags.get("highway") in ROAD_GROUPS:
-            group = f"map_osm_{ROAD_GROUPS[way.tags['highway']]}"
-            width = parse_meters(way.tags.get("width"), ROAD_WIDTHS[way.tags["highway"]])
-            road_lines.setdefault(group, []).append((points, width, way.is_closed))
+        width = road_width(way)
+        if road_z is None:
+            # Imported routes can be far outside the map. Allow four buffer radii for mitre joins.
+            x0, y0, x1, y1 = ground_bounds
+            pad = 2 * width
+            if not bounds_overlap(bounds_of_points(points), (x0 - pad, y0 - pad, x1 + pad, y1 + pad)):
+                continue
+        mesh = feature_mesh(meshes, f"map_osm_{road}", way.tags if osm_materials else None)
+        road_lines.setdefault(mesh.name, []).append((points, width, way.is_closed))
 
-    add_road_surfaces(meshes, road_lines, road_z, terrain, road_max_segment_length)
-    if terrain is None:
-        add_ground(meshes["Plane"], osm, projection, z=ground_z, min_half_width=min_ground_half_width)
+    grid = _build_ground(meshes, ground_bounds, ground_z, terrain, terrain_grid_size, ground_cover)
+    if Polygon is not None:
+        for name in meshes:
+            if name.partition("__")[0] == "map_osm_areas_park":
+                meshes[name] = fit_surface_to_ground(meshes[name], ground_bounds, grid, area_z - ground_z)
+
+    if road_z is None:
+        # Buffer in XY first. Only the exported ground mesh determines elevation.
+        add_road_surfaces(meshes, road_lines, ground_z + ROAD_CLEARANCE, None, None)
+        for name in road_lines:
+            meshes[name] = fit_surface_to_ground(meshes[name], ground_bounds, grid, ROAD_CLEARANCE)
     else:
-        add_terrain_ground(
-            meshes["Plane"],
-            osm,
-            projection,
-            terrain,
-            z=ground_z,
-            min_half_width=min_ground_half_width,
-            grid_size=terrain_grid_size,
-        )
+        step = terrain_aligned_max_edge(ground_bounds, terrain_grid_size) if terrain is not None else None
+        add_road_surfaces(meshes, road_lines, road_z, terrain, step)
     return {name: mesh for name, mesh in meshes.items() if mesh.faces}
+
+
+def _area_kind(tags: dict[str, str], building_member: bool = False) -> str | None:
+    """Apply the same feature priority to relations and closed ways."""
+    if not building_member and is_building(tags):
+        return "building"
+    if is_water(tags):
+        return "water"
+    if is_forest(tags):
+        return "forest"
+    if is_vegetation(tags):
+        return "vegetation"
+    if is_park_area(tags):
+        return "areas_park"
+    if is_pedestrian_area_tags(tags):
+        return "areas_steps" if tags["highway"] == "steps" else "areas_pedestrian"
+    return None
 
 
 def is_building(tags: dict[str, str]) -> bool:
@@ -350,6 +336,17 @@ def close(a: Point2, b: Point2, eps: float = 1e-6) -> bool:
     return abs(a[0] - b[0]) <= eps and abs(a[1] - b[1]) <= eps
 
 
+def road_width(way: Way) -> float:
+    highway = way.tags["highway"]
+    width = parse_meters(way.tags.get("width"))
+    if width is not None and width > 0:
+        return width
+    lanes = way.tags.get("lanes", "").strip()
+    if highway in {"motorway", "motorway_link"} and lanes.isdecimal() and int(lanes) > 0:
+        return 3.5 * int(lanes)
+    return ROAD_WIDTHS[highway]
+
+
 def road_cutout_segments(osm: OsmData, projection: LocalProjection) -> list[RoadCutout]:
     cutouts = []
     for way in osm.ways.values():
@@ -357,7 +354,7 @@ def road_cutout_segments(osm: OsmData, projection: LocalProjection) -> list[Road
         if highway not in ROAD_GROUPS:
             continue
         points = way_points(osm, way, projection)
-        radius = ROAD_WIDTHS[highway] * 0.5 + 0.5
+        radius = road_width(way) * 0.5 + 0.5
         for p0, p1 in zip(points, points[1:]):
             if close(p0, p1):
                 continue
@@ -404,6 +401,7 @@ def add_building(
     holes: list[list[Point2]] | None = None,
     top_z: float | None = None,
     terrain: TerrainModel | None = None,
+    osm_materials: bool = False,
 ) -> None:
     if len(polygon) < 3:
         return
@@ -412,8 +410,8 @@ def add_building(
     top_z = top_z if top_z is not None else building_height(tags, polygon)
     if top_z <= base_z:
         return
-    wall_mesh = meshes["map_osm_buildings-wall"]
-    roof_mesh = meshes["map_osm_buildings-roof"]
+    wall_mesh = feature_mesh(meshes, "map_osm_buildings-wall", tags if osm_materials else None)
+    roof_mesh = feature_mesh(meshes, "map_osm_buildings-roof", tags if osm_materials else None)
     ring = ensure_ccw(polygon)
 
     if tags.get("building") == "roof":
@@ -444,12 +442,7 @@ def add_wall_ring(
 ) -> None:
     for i, p0 in enumerate(ring):
         p1 = ring[(i + 1) % len(ring)]
-        a = point3(p0, base_z, terrain)
-        b = point3(p1, base_z, terrain)
-        c = point3(p1, top_z, terrain)
-        d = point3(p0, top_z, terrain)
-        mesh.add_triangle(a, b, c)
-        mesh.add_triangle(a, c, d)
+        add_wall_segment(mesh, p0, p1, base_z, top_z, terrain)
 
 
 def building_height(tags: dict[str, str], polygon: list[Point2] | None = None) -> float:
@@ -513,6 +506,8 @@ def building_part_base_heights(osm: OsmData, projection: LocalProjection) -> dic
         if len(ring) >= 3:
             parts.append((polygon_centroid(ring), base_z))
 
+    if not parts:
+        return {}
     parent_heights: dict[str, float] = {}
     for way in osm.ways.values():
         if "building" not in way.tags or "building:part" in way.tags or not way.is_closed:
@@ -548,31 +543,9 @@ def add_flat_polygon(
     terrain: TerrainModel | None = None,
 ) -> None:
     ring = ensure_ccw(clean_ring(polygon))
-    clean_holes = [ensure_cw(clean_ring(hole)) for hole in (holes or []) if len(clean_ring(hole)) >= 3]
+    clean_holes = [ensure_cw(hole) for hole in map(clean_ring, holes or []) if len(hole) >= 3]
     for a, b, c in triangulate_polygon(ring, clean_holes):
         mesh.add_triangle(point3(a, z, terrain), point3(b, z, terrain), point3(c, z, terrain))
-
-
-def add_clipped_park_area_polygon(
-    mesh: Mesh,
-    polygon: list[Point2],
-    z: float,
-    bounds: tuple[float, float, float, float],
-    road_cutouts: list[RoadCutout],
-    holes: list[list[Point2]] | None = None,
-    terrain: TerrainModel | None = None,
-    grid_bounds: tuple[float, float, float, float] | None = None,
-    grid_size: int = 0,
-) -> None:
-    clipped = clip_polygon_to_bounds(polygon, bounds)
-    if len(clipped) < 3:
-        return
-    kept_holes = [
-        clean_ring(hole)
-        for hole in (holes or [])
-        if len(clean_ring(hole)) >= 3 and all(point_in_bounds(point, bounds) for point in hole)
-    ]
-    add_park_area_polygon(mesh, clipped, z, road_cutouts, kept_holes, terrain, grid_bounds, grid_size)
 
 
 def add_park_area_polygon(
@@ -582,18 +555,28 @@ def add_park_area_polygon(
     road_cutouts: list[RoadCutout],
     holes: list[list[Point2]],
     terrain: TerrainModel | None,
-    grid_bounds: tuple[float, float, float, float] | None,
+    grid_bounds: Bounds | None,
     grid_size: int,
 ) -> None:
     ring = ensure_ccw(clean_ring(polygon))
-    clean_holes = [ensure_cw(clean_ring(hole)) for hole in holes if len(clean_ring(hole)) >= 3]
+    clean_holes = [ensure_cw(hole) for hole in map(clean_ring, holes) if len(hole) >= 3]
     polygon_bounds = bounds_of_points(ring)
     cutouts = [
         cutout for cutout in road_cutouts
         if bounds_overlap(polygon_bounds, cutout[3])
     ]
-    if not cutouts and terrain is None:
+    if not cutouts and (Polygon is not None or terrain is None):
         add_flat_polygon(mesh, ring, z, clean_holes)
+        return
+
+    if Polygon is not None:
+        # Cut the buffered road network out once, before triangulation. On
+        # terrain we drape these faces on the actual ground triangles later.
+        park = Polygon(ring, clean_holes)
+        if not park.is_valid:
+            park = park.buffer(0)
+        paths = unary_union([LineString([a, b]).buffer(radius, 4) for a, b, radius, _ in cutouts])
+        add_shapely_geometry(mesh, park.difference(paths), z, None)
         return
 
     max_edge = park_triangle_max_edge(ring, grid_bounds, grid_size)
@@ -607,17 +590,13 @@ def add_park_area_polygon(
 
 def park_triangle_max_edge(
     polygon: list[Point2],
-    grid_bounds: tuple[float, float, float, float] | None,
+    grid_bounds: Bounds | None,
     grid_size: int,
 ) -> float:
-    if grid_bounds is None:
-        min_x, min_y, max_x, max_y = bounds_of_points(polygon)
-    else:
-        return terrain_aligned_max_edge(grid_bounds, grid_size)
-    return terrain_aligned_max_edge((min_x, min_y, max_x, max_y), grid_size)
+    return terrain_aligned_max_edge(grid_bounds or bounds_of_points(polygon), grid_size)
 
 
-def terrain_aligned_max_edge(bounds: tuple[float, float, float, float], grid_size: int) -> float:
+def terrain_aligned_max_edge(bounds: Bounds, grid_size: int) -> float:
     min_x, min_y, max_x, max_y = bounds
     terrain_edge = max(max_x - min_x, max_y - min_y) / max(2, grid_size - 1)
     return min(terrain_edge, 5.0)
@@ -636,41 +615,13 @@ def add_vegetation_polygon(
         return
 
     ring = ensure_ccw(clean_ring(polygon))
-    clean_holes = [ensure_cw(clean_ring(hole)) for hole in (holes or []) if len(clean_ring(hole)) >= 3]
+    clean_holes = [ensure_cw(hole) for hole in map(clean_ring, holes or []) if len(hole) >= 3]
     top_z = z + height
     for a, b, c in triangulate_polygon(ring, clean_holes):
         mesh.add_triangle(point3(a, top_z, terrain), point3(b, top_z, terrain), point3(c, top_z, terrain))
     add_wall_ring(mesh, ring, z, top_z, terrain)
     for hole in clean_holes:
         add_wall_ring(mesh, hole, z, top_z, terrain)
-
-
-def add_clipped_vegetation_polygon(
-    mesh: Mesh,
-    polygon: list[Point2],
-    z: float,
-    height: float,
-    bounds: tuple[float, float, float, float],
-    holes: list[list[Point2]] | None = None,
-    terrain: TerrainModel | None = None,
-    grid_bounds: tuple[float, float, float, float] | None = None,
-    grid_size: int = 0,
-    road_cutouts: list[RoadCutout] | None = None,
-) -> None:
-    clipped = clip_polygon_to_bounds(polygon, bounds)
-    if len(clipped) < 3:
-        return
-    kept_holes = [
-        clean_ring(hole)
-        for hole in (holes or [])
-        if len(clean_ring(hole)) >= 3 and all(point_in_bounds(point, bounds) for point in hole)
-    ]
-    if road_cutouts:
-        kept_holes = [*kept_holes, *road_cutout_holes(clipped, road_cutouts)]
-    if terrain is not None and grid_bounds is not None:
-        add_draped_vegetation_polygon(mesh, clipped, z, height, kept_holes, terrain, grid_bounds, grid_size)
-        return
-    add_vegetation_polygon(mesh, clipped, z, height, kept_holes, terrain)
 
 
 def add_draped_vegetation_polygon(
@@ -680,7 +631,7 @@ def add_draped_vegetation_polygon(
     height: float,
     holes: list[list[Point2]],
     terrain: TerrainModel,
-    grid_bounds: tuple[float, float, float, float],
+    grid_bounds: Bounds,
     grid_size: int,
 ) -> None:
     min_x, min_y, max_x, max_y = grid_bounds
@@ -759,7 +710,7 @@ def add_wall_segment(
     p1: Point2,
     base_z: float,
     top_z: float,
-    terrain: TerrainModel,
+    terrain: TerrainModel | None,
 ) -> None:
     a = point3(p0, base_z, terrain)
     b = point3(p1, base_z, terrain)
@@ -881,7 +832,7 @@ def point_in_triangle(point: Point2, a: Point2, b: Point2, c: Point2) -> bool:
     return abs((area1 + area2 + area3) - area) <= max(1e-7, area * 1e-9)
 
 
-def osm_clip_bounds(osm: OsmData, projection: LocalProjection) -> tuple[float, float, float, float]:
+def osm_clip_bounds(osm: OsmData, projection: LocalProjection) -> Bounds:
     south, west, north, east = osm.bounds
     corners = [
         projection.project(south, west),
@@ -889,19 +840,14 @@ def osm_clip_bounds(osm: OsmData, projection: LocalProjection) -> tuple[float, f
         projection.project(north, east),
         projection.project(north, west),
     ]
-    return (
-        min(point[0] for point in corners),
-        min(point[1] for point in corners),
-        max(point[0] for point in corners),
-        max(point[1] for point in corners),
-    )
+    return bounds_of_points(corners)
 
 
 def ground_square_bounds(
     osm: OsmData,
     projection: LocalProjection,
     min_half_width: float,
-) -> tuple[float, float, float, float]:
+) -> Bounds:
     min_x, min_y, max_x, max_y = osm_clip_bounds(osm, projection)
     cx = (min_x + max_x) * 0.5
     cy = (min_y + max_y) * 0.5
@@ -909,20 +855,20 @@ def ground_square_bounds(
     return cx - half, cy - half, cx + half, cy + half
 
 
-def point_in_bounds(point: Point2, bounds: tuple[float, float, float, float]) -> bool:
+def point_in_bounds(point: Point2, bounds: Bounds) -> bool:
     min_x, min_y, max_x, max_y = bounds
     return min_x <= point[0] <= max_x and min_y <= point[1] <= max_y
 
 
-def bounds_of_points(points: list[Point2]) -> tuple[float, float, float, float]:
+def bounds_of_points(points: list[Point2]) -> Bounds:
     xs = [point[0] for point in points]
     ys = [point[1] for point in points]
     return min(xs), min(ys), max(xs), max(ys)
 
 
 def bounds_overlap(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
+    a: Bounds,
+    b: Bounds,
 ) -> bool:
     return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
 
@@ -949,22 +895,9 @@ def point_segment_distance(point: Point2, a: Point2, b: Point2) -> float:
     return math.hypot(point[0] - closest[0], point[1] - closest[1])
 
 
-def point_in_polygon(point: Point2, polygon: list[Point2]) -> bool:
-    inside = False
-    j = len(polygon) - 1
-    for i, pi in enumerate(polygon):
-        pj = polygon[j]
-        if (pi[1] > point[1]) != (pj[1] > point[1]):
-            x = (pj[0] - pi[0]) * (point[1] - pi[1]) / (pj[1] - pi[1]) + pi[0]
-            if point[0] < x:
-                inside = not inside
-        j = i
-    return inside
-
-
 def clip_polygon_to_bounds(
     polygon: list[Point2],
-    bounds: tuple[float, float, float, float],
+    bounds: Bounds,
 ) -> list[Point2]:
     min_x, min_y, max_x, max_y = bounds
     points = clean_ring(polygon)
@@ -1015,6 +948,86 @@ def cross2(a: Point2, b: Point2, c: Point2) -> float:
     return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 
+def _grid_strips(polygon, coordinate, start: int, stop: int):
+    """Clip a convex polygon to each unit strip it crosses in grid coordinates."""
+    def crossing(a, b, level):
+        t = (level - coordinate(a)) / (coordinate(b) - coordinate(a))
+        return lerp_point(a, b, t)
+
+    values = [coordinate(p) for p in polygon]
+    low, high = min(values), max(values)
+    for i in range(max(start, math.floor(low)), min(stop, math.ceil(high))):
+        part = polygon
+        if low < i:
+            part = clip_polygon_edge(part, lambda p: coordinate(p) >= i, lambda a, b: crossing(a, b, i))
+        if high > i + 1:
+            part = clip_polygon_edge(part, lambda p: coordinate(p) <= i + 1, lambda a, b: crossing(a, b, i + 1))
+        if len(part) >= 3:
+            yield i, part
+
+
+def _surface_patches(ring: list[Point2], size: int):
+    # In unit grid coordinates, all three ground edges lie on integer
+    # contours of x, y or x-y. Clip at each so no triangle spans a ridge.
+    for row, strip in _grid_strips(ring, lambda p: p[1], 0, size - 1):
+        for col, cell in _grid_strips(strip, lambda p: p[0], 0, size - 1):
+            diagonal = col - row
+            for _, part in _grid_strips(cell, lambda p: p[0] - p[1], diagonal - 1, diagonal + 1):
+                yield row, col, part
+
+
+def _add_surface_patch(mesh: Mesh, vertices: list[Point3]) -> None:
+    # Clipping can create slivers whose endpoints coincide at PLY precision.
+    points = [(float(np.float32(x)), float(np.float32(y)), z) for x, y, z in vertices]
+    for j in range(1, len(points) - 1):
+        a, b, c = points[0], points[j], points[j + 1]
+        xy = a[:2], b[:2], c[:2]
+        area = cross2(*xy)
+        if area == 0 or close(xy[0], xy[1]) or close(xy[1], xy[2]) or close(xy[2], xy[0]):
+            continue
+        if area < 0:
+            b, c = c, b
+        mesh.add_triangle(a, b, c)
+
+
+def fit_surface_to_ground(
+    surface: Mesh,
+    bounds: Bounds,
+    grid: list[Point3] | None,
+    clearance: float,
+) -> Mesh:
+    """Follow the actual ground triangles, including their SW–NE diagonals."""
+    fitted = Mesh(surface.name, material=surface.material)
+    x0, y0, x1, _ = bounds
+    if grid is not None:
+        size = math.isqrt(len(grid))
+        step = (x1 - x0) / (size - 1)
+
+    for face in surface.faces:
+        ring = [surface.vertices[i][:2] for i in face]
+        if grid is None:
+            if not all(point_in_bounds(p, bounds) for p in ring):
+                ring = clip_polygon_to_bounds(ring, bounds)
+            z = surface.vertices[face[0]][2]
+            _add_surface_patch(fitted, [(x, y, z) for x, y in ring])
+            continue
+
+        ring = [((x - x0) / step, (y - y0) / step) for x, y in ring]
+        for row, col, part in _surface_patches(ring, size):
+            i = row * size + col
+            a, b, c, d = (grid[j][2] for j in (i, i + 1, i + size + 1, i + size))
+            vertices = []
+            for x, y in part:
+                u, v = x - col, y - row
+                if u >= v:
+                    z = a * (1 - u) + b * (u - v) + c * v
+                else:
+                    z = a * (1 - v) + d * (v - u) + c * u
+                vertices.append((x0 + x * step, y0 + y * step, z + clearance))
+            _add_surface_patch(fitted, vertices)
+    return fitted
+
+
 def add_road_surfaces(
     meshes: dict[str, Mesh],
     road_lines: dict[str, list[tuple[list[Point2], float, bool]]],
@@ -1052,13 +1065,15 @@ def add_road_surfaces(
         if accumulated is not None and not accumulated.is_empty:
             geometry = geometry.difference(accumulated)
         add_shapely_geometry(meshes[group], geometry, z, terrain)
-        accumulated = group_geometries[group] if accumulated is None else unary_union([accumulated, group_geometries[group]])
+        accumulated = group_geometries[group] if accumulated is None else accumulated.union(group_geometries[group])
 
 
 def road_group_order(group_geometries) -> list[str]:
-    ordered = [f"map_osm_{group}" for group in ROAD_GROUP_PRIORITY if f"map_osm_{group}" in group_geometries]
-    ordered.extend(sorted(group for group in group_geometries if group not in ordered))
-    return ordered
+    priority = {f"map_osm_{group}": i for i, group in enumerate(ROAD_GROUP_PRIORITY)}
+    # Keep junction priority across material splits. Tagged ways win ties.
+    return sorted(group_geometries, key=lambda name: (
+        priority.get(name.partition("__")[0], len(priority)), "__" not in name, name,
+    ))
 
 
 def road_buffer_geometry(
@@ -1202,68 +1217,82 @@ def add_segment_rectangles(
             mesh.add_triangle(a, c, d)
 
 
-def add_ground(mesh: Mesh, osm: OsmData, projection: LocalProjection, *, z: float, min_half_width: float) -> None:
-    south, west, north, east = osm.bounds
-    corners = [
-        projection.project(south, west),
-        projection.project(south, east),
-        projection.project(north, east),
-        projection.project(north, west),
-    ]
-    min_x = min(p[0] for p in corners)
-    max_x = max(p[0] for p in corners)
-    min_y = min(p[1] for p in corners)
-    max_y = max(p[1] for p in corners)
-    cx = (min_x + max_x) * 0.5
-    cy = (min_y + max_y) * 0.5
-    half = max(max(max_x - min_x, max_y - min_y) * 0.5 + 250.0, min_half_width)
-    a = (cx - half, cy - half, z)
-    b = (cx + half, cy - half, z)
-    c = (cx + half, cy + half, z)
-    d = (cx - half, cy + half, z)
+def _add_ground_quad(mesh: Mesh, bounds: Bounds, z: float) -> None:
+    west, south, east, north = bounds
+    a, b = (west, south, z), (east, south, z)
+    c, d = (east, north, z), (west, north, z)
     mesh.add_triangle(a, b, c)
     mesh.add_triangle(a, c, d)
 
 
-def add_terrain_ground(
-    mesh: Mesh,
-    osm: OsmData,
-    projection: LocalProjection,
-    terrain: TerrainModel,
-    *,
+def _build_ground(
+    meshes: dict[str, Mesh],
+    bounds: Bounds,
     z: float,
-    min_half_width: float,
+    terrain: TerrainModel | None,
     grid_size: int,
-) -> None:
-    south, west, north, east = osm.bounds
-    corners = [
-        projection.project(south, west),
-        projection.project(south, east),
-        projection.project(north, east),
-        projection.project(north, west),
-    ]
-    min_x = min(p[0] for p in corners)
-    max_x = max(p[0] for p in corners)
-    min_y = min(p[1] for p in corners)
-    max_y = max(p[1] for p in corners)
+    cover: np.ndarray | None,
+) -> list[Point3] | None:
+    plane = meshes["Plane"]
+    targets = {}
+    if cover is not None:
+        for code in np.unique(cover):
+            material = LAND_COVER.get(code, Material("ground"))
+            targets[code] = material_mesh(meshes, "Plane", material)
+
+    if terrain is None:
+        if cover is None:
+            _add_ground_quad(plane, bounds, z)
+        else:
+            add_flat_cover(targets, cover, bounds, z)
+        return None
+
+    size = max(2, grid_size)
+    vertices = terrain_vertices(bounds, terrain, z, size)
+    for row in range(size - 1):
+        for col in range(size - 1):
+            i = row * size + col
+            a, b = vertices[i], vertices[i + 1]
+            c, d = vertices[i + size + 1], vertices[i + size]
+            target = plane if cover is None else targets[cover[row, col]]
+            target.add_triangle(a, b, c)
+            target.add_triangle(a, c, d)
+    return vertices
+
+
+def add_flat_cover(targets: dict[int, Mesh], cover: np.ndarray, bounds: Bounds, z: float) -> None:
+    """Merge equal horizontal runs across rows without moving any class boundary."""
+    x0, y0, x1, y1 = bounds
+    rows, cols = cover.shape
+    dx, dy = (x1 - x0) / cols, (y1 - y0) / rows
+    active = {}
+    for row in range(rows + 1):
+        runs = {}
+        if row < rows:
+            values = cover[row]
+            edges = [0, *(np.flatnonzero(values[1:] != values[:-1]) + 1).tolist(), cols]
+            for left, right in zip(edges, edges[1:]):
+                key = (left, right, values[left])
+                runs[key] = active.pop(key, row)
+        for (left, right, code), start in active.items():
+            west, east = x0 + left * dx, x0 + right * dx
+            south, north = y0 + start * dy, y0 + row * dy
+            _add_ground_quad(targets[code], (west, south, east, north), z)
+        active = runs
+
+
+def terrain_vertices(bounds: Bounds, terrain: TerrainModel, z: float, size: int) -> list[Point3]:
+    min_x, min_y, max_x, max_y = bounds
     cx = (min_x + max_x) * 0.5
     cy = (min_y + max_y) * 0.5
-    half = max(max(max_x - min_x, max_y - min_y) * 0.5 + 250.0, min_half_width)
-    size = max(2, grid_size)
+    half = (max_x - min_x) * 0.5
     vertices = []
     for row in range(size):
         y = cy - half + 2.0 * half * row / (size - 1)
         for col in range(size):
             x = cx - half + 2.0 * half * col / (size - 1)
             vertices.append(point3((x, y), z, terrain))
-    for row in range(size - 1):
-        for col in range(size - 1):
-            a = vertices[row * size + col]
-            b = vertices[row * size + col + 1]
-            c = vertices[(row + 1) * size + col + 1]
-            d = vertices[(row + 1) * size + col]
-            mesh.add_triangle(a, b, c)
-            mesh.add_triangle(a, c, d)
+    return vertices
 
 
 def relation_polygons_with_holes(

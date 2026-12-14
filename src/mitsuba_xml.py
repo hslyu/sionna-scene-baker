@@ -10,29 +10,12 @@ from .geometry import Mesh
 from .materials import MATERIALS, make_material_xml, material_for_mesh
 
 
-SHAPE_IDS = {
-    "map_osm_buildings-wall": "py_buildings_wall",
-    "map_osm_buildings-roof": "py_buildings_roof",
-    "map_osm_water": "py_water",
-    "map_osm_forest": "py_forest",
-    "map_osm_vegetation": "py_vegetation",
-    "map_osm_areas_park": "py_areas_park",
-    "map_osm_areas_pedestrian": "py_areas_pedestrian",
-    "map_osm_areas_steps": "py_areas_steps",
-    "map_osm_roads_primary": "py_roads_primary",
-    "map_osm_roads_trunk": "py_roads_trunk",
-    "map_osm_roads_secondary": "py_roads_secondary",
-    "map_osm_roads_tertiary": "py_roads_tertiary",
-    "map_osm_roads_residential": "py_roads_residential",
-    "map_osm_roads_service": "py_roads_service",
-    "map_osm_roads_unclassified": "py_roads_unclassified",
-    "map_osm_roads_track": "py_roads_track",
-    "map_osm_roads_pedestrian": "py_roads_pedestrian",
-    "map_osm_paths_footway": "py_paths_footway",
-    "map_osm_paths_cycleway": "py_paths_cycleway",
-    "map_osm_paths_steps": "py_paths_steps",
-    "Plane": "py_ground",
-}
+def _shape_id(base: str) -> str:
+    if base == "Plane":
+        return "py_ground"
+    if base.startswith("map_osm_"):
+        base = base.removeprefix("map_osm_").replace("-", "_")
+    return f"py_{base}"
 
 
 def use_face_normals(mesh_name: str) -> bool:
@@ -43,14 +26,22 @@ def write_scene_xml(xml_path: Path, mesh_dir: Path, meshes: dict[str, Mesh]) -> 
     xml_path.parent.mkdir(parents=True, exist_ok=True)
     root = ET.Element("scene", {"version": "3.0.0"})
     ET.SubElement(root, "integrator", {"type": "path"})
-    for material_id, params in MATERIALS.items():
+    materials = MATERIALS.copy()
+    names = sorted(meshes)
+    for name in names:
+        material = meshes[name].material
+        if material is not None:
+            materials[material.id] = material.parameters()
+    for material_id, params in materials.items():
         root.append(make_material_xml(material_id, params))
 
-    for mesh_name in sorted(meshes):
+    for mesh_name in names:
+        material = meshes[mesh_name].material
+        base, separator, suffix = mesh_name.partition("__")
         mesh_path = mesh_dir / f"{mesh_name}.ply"
         shape = ET.SubElement(root, "shape", {
             "type": "ply",
-            "id": SHAPE_IDS.get(mesh_name, f"py_{mesh_name}"),
+            "id": _shape_id(base) + separator + suffix,
         })
         ET.SubElement(shape, "string", {
             "name": "filename",
@@ -61,7 +52,7 @@ def write_scene_xml(xml_path: Path, mesh_dir: Path, meshes: dict[str, Mesh]) -> 
             "value": str(use_face_normals(mesh_name)).lower(),
         })
         ET.SubElement(shape, "ref", {
-            "id": f"mat-{material_for_mesh(mesh_name)}",
+            "id": f"mat-{material.id if material else material_for_mesh(mesh_name)}",
             "name": "bsdf",
         })
 

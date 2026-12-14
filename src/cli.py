@@ -3,31 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import math
 import shutil
-import struct
 import tempfile
 import weakref
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .geometry import (
     ROAD_GROUPS,
-    Mesh,
-    add_terrain_ground,
     build_scene_meshes,
+    ground_square_bounds,
     is_building,
-    is_forest,
-    is_park_area,
     is_pedestrian_area,
-    is_vegetation,
+    is_pedestrian_area_tags,
     is_water,
+    terrain_vertices,
 )
 from .mitsuba_xml import write_scene_xml
 from .osm_reader import read_osm
 from .overpass import DEFAULT_OVERPASS_URL, download_osm
-from .ply import write_binary_ply
-from .projection import projection_from_bounds
+from .ply import read_binary_ply, write_binary_ply
+from .projection import longitude_bounds, projection_from_bounds
 from .scene_utils import register
 from .terrain import TerrainModel, ensure_hgt_tiles
+from .worldcover import read_worldcover
 
 
 def build_scene(
@@ -39,21 +39,33 @@ def build_scene(
     terrain_dir: Path | None = None,
     clean: bool = True,
     ground_z: float = -0.8,
-    road_z: float = 0.3,
+    road_z: float | None = None,
     area_z: float = 0.0,
     water_z: float = 0.2,
     vegetation_z: float = 0.0,
     vegetation_height: float = 0.5,
     min_ground_half_width: float = 700.0,
-    terrain_grid_size: int = 96,
+    terrain_grid_size: int | None = None,
     terrain_vegetation_clearance: float = 0.0,
+    osm_materials: bool = False,
+    worldcover: str | Path | None = None,
 ) -> None:
+    osm_path, out_xml, mesh_dir = map(Path, (osm_path, out_xml, mesh_dir))
+    if terrain_dir is not None:
+        terrain_dir = Path(terrain_dir)
+    if worldcover is not None and (not isinstance(worldcover, (str, Path)) or worldcover == ""):
+        raise ValueError('worldcover must be None, "auto", or a path to a WorldCover raster')
     osm = read_osm(osm_path)
     projection = projection_from_bounds(*osm.bounds)
+    bounds = ground_square_bounds(osm, projection, min_ground_half_width)
+    if terrain_grid_size is None:
+        # Match the source resolution for local scenes, bounding work on large maps.
+        terrain_grid_size = 96 if worldcover is None else min(384, math.ceil((bounds[2] - bounds[0]) / 10) + 1)
     terrain = None
     if terrain_enabled:
         terrain_dir = terrain_dir or osm_path.parent.parent / "terrain"
-        south, west, north, east = terrain_download_bounds(osm)
+        corners = [projection.unproject(x, y) for x in bounds[::2] for y in bounds[1::2]]
+        south, west, north, east = terrain_download_bounds(osm, corners, include_roads=road_z is not None)
         ensure_hgt_tiles(
             terrain_dir,
             south=south,
@@ -61,13 +73,13 @@ def build_scene(
             north=north,
             east=east,
             projection=projection,
-            margin_m=min_ground_half_width,
+            margin_m=min_ground_half_width if road_z is not None else 0.0,
         )
         terrain = TerrainModel.from_directory(
             terrain_dir,
             projection,
-            center_lat=(osm.bounds[0] + osm.bounds[2]) * 0.5,
-            center_lon=(osm.bounds[1] + osm.bounds[3]) * 0.5,
+            center_lat=projection.lat0,
+            center_lon=projection.lon0,
         )
         reference_ground = mesh_dir.parent / "meshes_sionna_terrain" / "terrain_ground.ply"
         if reference_ground.exists():
@@ -81,9 +93,9 @@ def build_scene(
             ) - ply_mean_z(reference_ground)
             print(f"Aligned terrain ground height to {reference_ground}")
 
-    if mesh_dir.exists() and clean:
-        shutil.rmtree(mesh_dir)
-    mesh_dir.mkdir(parents=True, exist_ok=True)
+    ground_cover = None
+    if worldcover is not None:
+        ground_cover = read_worldcover(worldcover, projection, bounds, terrain_grid_size)
 
     meshes = build_scene_meshes(
         osm,
@@ -97,16 +109,36 @@ def build_scene(
         min_ground_half_width=min_ground_half_width,
         terrain=terrain,
         terrain_grid_size=terrain_grid_size,
+        osm_materials=osm_materials or worldcover is not None,
+        ground_cover=ground_cover,
     )
+    old_meshes = _scene_mesh_paths(out_xml, mesh_dir) if clean else set()
+    mesh_dir.mkdir(parents=True, exist_ok=True)
     for name, mesh in meshes.items():
         write_binary_ply(mesh_dir / f"{name}.ply", mesh)
 
     write_scene_xml(out_xml, mesh_dir, meshes)
+    for path in old_meshes - set(meshes):
+        (mesh_dir / f"{path}.ply").unlink(missing_ok=True)
     print(f"Wrote {out_xml}")
     print(f"Wrote {len(meshes)} meshes to {mesh_dir}")
     for name in sorted(meshes):
         mesh = meshes[name]
         print(f"  {name}: vertices={len(mesh.vertices)} faces={len(mesh.faces)}")
+
+
+def _scene_mesh_paths(xml: Path, mesh_dir: Path) -> set[str]:
+    """Limit stale mesh cleanup to files referenced by the previous export."""
+    if not xml.is_file():
+        return set()
+    try:
+        root = ET.parse(xml).getroot()
+    except ET.ParseError:
+        return set()
+    directory = mesh_dir.resolve()
+    paths = (xml.parent / node.attrib["value"]
+             for node in root.findall("shape[@type='ply']/string[@name='filename'][@value]"))
+    return {path.stem for path in paths if path.suffix == ".ply" and path.parent.resolve() == directory}
 
 
 def terrain_ground_mean_z(
@@ -118,22 +150,15 @@ def terrain_ground_mean_z(
     min_ground_half_width: float,
     grid_size: int,
 ) -> float:
-    mesh = Mesh("terrain_ground_probe")
-    add_terrain_ground(
-        mesh,
-        osm,
-        projection,
-        terrain,
-        z=ground_z,
-        min_half_width=min_ground_half_width,
-        grid_size=grid_size,
-    )
-    return sum(vertex[2] for vertex in mesh.vertices) / len(mesh.vertices)
+    bounds = ground_square_bounds(osm, projection, min_ground_half_width)
+    vertices = terrain_vertices(bounds, terrain, ground_z, max(2, grid_size))
+    return sum(vertex[2] for vertex in vertices) / len(vertices)
 
 
-def terrain_download_bounds(osm) -> tuple[float, float, float, float]:
-    lats = [osm.bounds[0], osm.bounds[2]]
-    lons = [osm.bounds[1], osm.bounds[3]]
+def terrain_download_bounds(osm, corners=(), *, include_roads: bool = True) -> tuple[float, float, float, float]:
+    # Vegetation, parks and ground-following roads are clipped before sampling.
+    lats = [osm.bounds[0], osm.bounds[2], *(lat for lat, _ in corners)]
+    lons = [osm.bounds[1], osm.bounds[3], *(lon for _, lon in corners)]
 
     def add_way_nodes(way) -> None:
         for ref in way.node_refs:
@@ -146,9 +171,7 @@ def terrain_download_bounds(osm) -> tuple[float, float, float, float]:
         if (
             is_building(relation.tags)
             or is_water(relation.tags)
-            or is_forest(relation.tags)
-            or is_vegetation(relation.tags)
-            or is_park_area(relation.tags)
+            or is_pedestrian_area_tags(relation.tags)
         ):
             for member in relation.members:
                 if member.member_type == "way":
@@ -160,49 +183,37 @@ def terrain_download_bounds(osm) -> tuple[float, float, float, float]:
         if (
             is_building(way.tags)
             or is_water(way.tags)
-            or is_forest(way.tags)
-            or is_vegetation(way.tags)
-            or is_park_area(way.tags)
             or is_pedestrian_area(way)
-            or way.tags.get("highway") in ROAD_GROUPS
+            or (include_roads and way.tags.get("highway") in ROAD_GROUPS)
         ):
             add_way_nodes(way)
 
-    return min(lats), min(lons), max(lats), max(lons)
+    west, east = longitude_bounds(lons)
+    return min(lats), west, max(lats), east
 
 
 def ply_mean_z(path: Path) -> float:
-    with path.open("rb") as f:
-        header = []
-        while True:
-            line = f.readline()
-            if not line:
-                raise ValueError(f"{path} ended before PLY header finished")
-            text = line.decode("ascii").strip()
-            header.append(text)
-            if text == "end_header":
-                break
+    vertices, _ = read_binary_ply(path, read_faces=False)
+    return sum(map(float, vertices[:, 2])) / len(vertices)
 
-        vertex_count = 0
-        vertex_types = []
-        in_vertex = False
-        for line in header:
-            parts = line.split()
-            if parts[:2] == ["element", "vertex"]:
-                vertex_count = int(parts[2])
-                in_vertex = True
-            elif parts and parts[0] == "element":
-                in_vertex = False
-            elif in_vertex and parts[:1] == ["property"]:
-                vertex_types.append(parts[1])
 
-        formats = {"float": "f", "float32": "f", "double": "d", "float64": "d"}
-        fmt = "<" + "".join(formats.get(t, "f") for t in vertex_types)
-        step = struct.calcsize(fmt)
-        total_z = 0.0
-        for _ in range(vertex_count):
-            total_z += struct.unpack(fmt, f.read(step))[2]
-    return total_z / vertex_count
+def _build_options(args: argparse.Namespace) -> dict:
+    keys = (
+        "terrain_dir",
+        "clean",
+        "ground_z",
+        "road_z",
+        "area_z",
+        "water_z",
+        "vegetation_z",
+        "vegetation_height",
+        "min_ground_half_width",
+        "terrain_grid_size",
+        "terrain_vegetation_clearance",
+        "osm_materials",
+        "worldcover",
+    )
+    return {key: getattr(args, key) for key in keys}
 
 
 def build(args: argparse.Namespace) -> None:
@@ -211,17 +222,7 @@ def build(args: argparse.Namespace) -> None:
         out_xml=args.out_xml,
         mesh_dir=args.out_mesh_dir,
         terrain_enabled=args.terrain,
-        terrain_dir=args.terrain_dir,
-        clean=args.clean,
-        ground_z=args.ground_z,
-        road_z=args.road_z,
-        area_z=args.area_z,
-        water_z=args.water_z,
-        vegetation_z=args.vegetation_z,
-        vegetation_height=args.vegetation_height,
-        min_ground_half_width=args.min_ground_half_width,
-        terrain_grid_size=args.terrain_grid_size,
-        terrain_vegetation_clearance=args.terrain_vegetation_clearance,
+        **_build_options(args),
     )
 
 
@@ -236,17 +237,7 @@ def bbox(args: argparse.Namespace) -> None:
         reuse_osm=args.reuse_osm,
         overpass_url=args.overpass_url,
         overpass_timeout=args.overpass_timeout,
-        terrain_dir=args.terrain_dir,
-        clean=args.clean,
-        ground_z=args.ground_z,
-        road_z=args.road_z,
-        area_z=args.area_z,
-        water_z=args.water_z,
-        vegetation_z=args.vegetation_z,
-        vegetation_height=args.vegetation_height,
-        min_ground_half_width=args.min_ground_half_width,
-        terrain_grid_size=args.terrain_grid_size,
-        terrain_vegetation_clearance=args.terrain_vegetation_clearance,
+        **_build_options(args),
     )
 
 
@@ -264,17 +255,18 @@ def build_scene_from_bbox(
     terrain_dir: Path | None = None,
     clean: bool = True,
     ground_z: float = -0.8,
-    road_z: float = 0.3,
+    road_z: float | None = None,
     area_z: float = 0.0,
     water_z: float = 0.2,
     vegetation_z: float = 0.0,
     vegetation_height: float = 0.5,
     min_ground_half_width: float = 700.0,
-    terrain_grid_size: int = 96,
+    terrain_grid_size: int | None = None,
     terrain_vegetation_clearance: float = 0.0,
+    osm_materials: bool = False,
+    worldcover: str | Path | None = None,
 ) -> Path:
     south, north = sorted((lat_min, lat_max))
-    west, east = sorted((lon_min, lon_max))
     terrain_enabled = terrain == "terrain" or terrain is True
     out_dir = Path(out_dir)
     scene_prefix = out_dir.name or "scene"
@@ -285,6 +277,11 @@ def build_scene_from_bbox(
     terrain_dir = Path(terrain_dir) if terrain_dir is not None else out_dir / "terrain"
 
     if not reuse_osm or not osm_path.exists():
+        if not (-90 <= south < north <= 90 and -180 <= lon_min <= 180 and -180 <= lon_max <= 180):
+            raise ValueError("Expected valid geographic bounds in degrees")
+        west, east = longitude_bounds([lon_min, lon_max])
+        if west == east or west - east == 360:
+            raise ValueError("Longitude bounds must span a nonzero distance")
         print(f"Downloading OSM to {osm_path}")
         download_osm(
             osm_path,
@@ -314,6 +311,8 @@ def build_scene_from_bbox(
         min_ground_half_width=min_ground_half_width,
         terrain_grid_size=terrain_grid_size,
         terrain_vegetation_clearance=terrain_vegetation_clearance,
+        osm_materials=osm_materials,
+        worldcover=worldcover,
     )
     return out_xml
 
@@ -333,19 +332,21 @@ def load_scene(
     terrain_dir: Path | None = None,
     clean: bool = True,
     ground_z: float = -0.8,
-    road_z: float = 0.3,
+    road_z: float | None = None,
     area_z: float = 0.0,
     water_z: float = 0.2,
     vegetation_z: float = 0.0,
     vegetation_height: float = 0.5,
     min_ground_half_width: float = 700.0,
-    terrain_grid_size: int = 96,
+    terrain_grid_size: int | None = None,
     terrain_vegetation_clearance: float = 0.0,
+    osm_materials: bool = False,
+    worldcover: str | Path | None = None,
 ):
     try:
         from sionna.rt import load_scene as sionna_load_scene
     except ImportError as exc:  # pragma: no cover - depends on optional Sionna install
-        raise ImportError("scenebaker.load_scene requires sionna to be installed") from exc
+        raise ImportError("scenebaker.load_scene requires sionna-rt (pip install sionna-rt)") from exc
 
     temp_out_dir = None
     if out_dir is None:
@@ -374,6 +375,8 @@ def load_scene(
             min_ground_half_width=min_ground_half_width,
             terrain_grid_size=terrain_grid_size,
             terrain_vegetation_clearance=terrain_vegetation_clearance,
+            osm_materials=osm_materials,
+            worldcover=worldcover,
         )
         scene = sionna_load_scene(str(scene_xml), merge_shapes=merge_shapes)
         register(scene, scene_xml)
@@ -409,7 +412,7 @@ class _TempSceneFiles:
 
 def add_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ground-z", type=float, default=-0.8)
-    parser.add_argument("--road-z", type=float, default=0.3)
+    parser.add_argument("--road-z", type=float, help="Override road Z in meters (default: follow ground + 0.01 m)")
     parser.add_argument("--area-z", type=float, default=0.0)
     parser.add_argument("--water-z", type=float, default=0.2)
     parser.add_argument("--vegetation-z", type=float, default=0.0)
@@ -417,10 +420,29 @@ def add_build_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-ground-half-width", type=float, default=700.0)
     parser.add_argument("--terrain", action="store_true")
     parser.add_argument("--terrain-dir", type=Path)
-    parser.add_argument("--terrain-grid-size", type=int, default=96)
+    parser.add_argument("--terrain-grid-size", type=int,
+                        help="Grid vertices per side (default: 96, or ~10 m spacing up to 384 with WorldCover)")
     parser.add_argument("--terrain-vegetation-clearance", type=float, default=0.0)
-    parser.add_argument("--no-clean", action="store_false", dest="clean")
+    parser.add_argument("--osm-materials", action="store_true",
+                        help="Use OSM materials, colors and conservative name hints")
+    parser.add_argument("--worldcover", nargs="?", const="auto", metavar="auto|FILE",
+                        help="Experimental ESA WorldCover ground grid (also enables --osm-materials)")
+    parser.add_argument("--no-clean", action="store_false", dest="clean",
+                        help="Keep meshes from the previous export that are no longer referenced")
     parser.set_defaults(clean=True)
+
+
+def add_bbox_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("lat_min", type=float)
+    parser.add_argument("lat_max", type=float)
+    parser.add_argument("lon_min", type=float)
+    parser.add_argument("lon_max", type=float)
+    parser.add_argument("terrain_mode", nargs="?", choices=("terrain",))
+    parser.add_argument("--out-dir", type=Path, default=Path("data/custom"))
+    parser.add_argument("--reuse-osm", action="store_true")
+    parser.add_argument("--overpass-url", default=DEFAULT_OVERPASS_URL)
+    parser.add_argument("--overpass-timeout", type=int, default=180)
+    add_build_options(parser)
 
 
 def main() -> None:
@@ -435,16 +457,7 @@ def main() -> None:
     build_parser.set_defaults(func=build)
 
     bbox_parser = subparsers.add_parser("bbox")
-    bbox_parser.add_argument("lat_min", type=float)
-    bbox_parser.add_argument("lat_max", type=float)
-    bbox_parser.add_argument("lon_min", type=float)
-    bbox_parser.add_argument("lon_max", type=float)
-    bbox_parser.add_argument("terrain_mode", nargs="?", choices=("terrain",))
-    bbox_parser.add_argument("--out-dir", type=Path, default=Path("data/custom"))
-    bbox_parser.add_argument("--reuse-osm", action="store_true")
-    bbox_parser.add_argument("--overpass-url", default=DEFAULT_OVERPASS_URL)
-    bbox_parser.add_argument("--overpass-timeout", type=int, default=180)
-    add_build_options(bbox_parser)
+    add_bbox_options(bbox_parser)
     bbox_parser.set_defaults(func=bbox)
 
     args = parser.parse_args()

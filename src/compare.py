@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+if __package__:
+    from .ply import read_binary_ply
+else:
+    from ply import read_binary_ply
 
 
 def scene_summary(scene_xml: Path) -> dict:
@@ -48,54 +52,18 @@ def semantic_name(stem: str) -> str:
                       "_elm__27", "_elm__30", "_elm__33", "_elm__36", "_elm__39", "_elm__41",
                       "_elm__43", "_elm__46", "_elm__48"):
             stem = stem.replace(token, "")
-    if stem.startswith("Plane"):
+    if stem.startswith("Plane") and not stem.startswith("Plane__"):
         return "Plane"
     return stem
 
 
 def mesh_summary(path: Path) -> dict:
-    with path.open("rb") as f:
-        header = []
-        while True:
-            line = f.readline()
-            if not line:
-                raise ValueError(f"{path} ended before PLY header finished")
-            header.append(line.decode("ascii").strip())
-            if line == b"end_header\n":
-                break
-
-        vertex_count = 0
-        face_count = 0
-        vertex_types = []
-        in_vertex = False
-        for line in header:
-            parts = line.split()
-            if parts[:2] == ["element", "vertex"]:
-                vertex_count = int(parts[2])
-                in_vertex = True
-            elif parts[:2] == ["element", "face"]:
-                face_count = int(parts[2])
-                in_vertex = False
-            elif parts and parts[0] == "element":
-                in_vertex = False
-            elif in_vertex and parts[:1] == ["property"]:
-                vertex_types.append(parts[1])
-
-        formats = {"float": "f", "float32": "f", "double": "d", "float64": "d"}
-        fmt = "<" + "".join(formats.get(t, "f") for t in vertex_types)
-        step = struct.calcsize(fmt)
-        mins = [math.inf, math.inf, math.inf]
-        maxs = [-math.inf, -math.inf, -math.inf]
-        for _ in range(vertex_count):
-            values = struct.unpack(fmt, f.read(step))
-            for i in range(3):
-                mins[i] = min(mins[i], values[i])
-                maxs[i] = max(maxs[i], values[i])
+    vertices, face_count = read_binary_ply(path, read_faces=False)
     return {
-        "vertices": vertex_count,
+        "vertices": len(vertices),
         "faces": face_count,
-        "bbox_min": mins,
-        "bbox_max": maxs,
+        "bbox_min": vertices.min(axis=0).tolist() if len(vertices) else [math.inf] * 3,
+        "bbox_max": vertices.max(axis=0).tolist() if len(vertices) else [-math.inf] * 3,
     }
 
 

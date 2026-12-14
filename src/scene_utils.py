@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import struct
 import weakref
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -10,30 +9,13 @@ from pathlib import Path
 
 import numpy as np
 
+from .ply import read_binary_ply
+
 
 GROUND_MATERIALS = {"mat-ground"}
 VEGETATION_MATERIALS = {"mat-vegetation", "mat-park"}
 BUILDING_ROOF_MATERIALS = {"mat-building_roof"}
 IGNORED_OCCUPANCY_MATERIALS = GROUND_MATERIALS | VEGETATION_MATERIALS
-
-PLY_SCALAR_TYPES = {
-    "char": "b",
-    "int8": "b",
-    "uchar": "B",
-    "uint8": "B",
-    "short": "h",
-    "int16": "h",
-    "ushort": "H",
-    "uint16": "H",
-    "int": "i",
-    "int32": "i",
-    "uint": "I",
-    "uint32": "I",
-    "float": "f",
-    "float32": "f",
-    "double": "d",
-    "float64": "d",
-}
 
 _SCENE_XMLS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SCENE_INDICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -166,7 +148,7 @@ def _read_scene_meshes(scene_xml: Path) -> list[Mesh]:
         bsdf = shape.find("./ref[@name='bsdf']")
         material_id = bsdf.attrib.get("id", "") if bsdf is not None else ""
         mesh_path = scene_xml.parent / filename.attrib["value"]
-        vertices, faces = _read_ply(mesh_path)
+        vertices, faces = read_binary_ply(mesh_path)
         meshes.append(Mesh(
             vertices=vertices,
             faces=faces,
@@ -177,100 +159,19 @@ def _read_scene_meshes(scene_xml: Path) -> list[Mesh]:
     return meshes
 
 
-def _read_ply(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    with path.open("rb") as handle:
-        header = []
-        while True:
-            line = handle.readline()
-            if not line:
-                raise ValueError(f"{path} ended before PLY header finished")
-            decoded = line.decode("ascii").strip()
-            header.append(decoded)
-            if decoded == "end_header":
-                break
-
-        if not header or header[0] != "ply":
-            raise ValueError(f"{path} is not a PLY file")
-        fmt_line = next((line for line in header if line.startswith("format ")), "")
-        if "binary_little_endian" in fmt_line:
-            endian = "<"
-        elif "binary_big_endian" in fmt_line:
-            endian = ">"
-        else:
-            raise ValueError(f"{path} must be binary PLY, got {fmt_line!r}")
-
-        vertex_count = None
-        face_count = 0
-        vertex_types = []
-        face_count_type = "uchar"
-        face_index_type = "int"
-        in_vertex = False
-        in_face = False
-        for line in header:
-            parts = line.split()
-            if parts[:2] == ["element", "vertex"]:
-                vertex_count = int(parts[2])
-                in_vertex = True
-                in_face = False
-            elif parts[:2] == ["element", "face"]:
-                face_count = int(parts[2])
-                in_vertex = False
-                in_face = True
-            elif parts[:1] == ["element"]:
-                in_vertex = False
-                in_face = False
-            elif in_vertex and len(parts) >= 3 and parts[0] == "property":
-                if parts[1] == "list":
-                    raise ValueError(f"{path} has list property in vertex element")
-                vertex_types.append(parts[1])
-            elif in_face and len(parts) >= 5 and parts[:2] == ["property", "list"]:
-                face_count_type = parts[2]
-                face_index_type = parts[3]
-
-        if vertex_count is None:
-            raise ValueError(f"{path} has no vertex element")
-        if len(vertex_types) < 3:
-            raise ValueError(f"{path} has fewer than three vertex properties")
-
-        vertex_fmt = endian + "".join(_ply_type(t) for t in vertex_types)
-        vertex_step = struct.calcsize(vertex_fmt)
-        vertices = np.empty((vertex_count, len(vertex_types)), dtype=np.float64)
-        for idx in range(vertex_count):
-            vertices[idx] = struct.unpack(vertex_fmt, handle.read(vertex_step))
-
-        count_fmt = endian + _ply_type(face_count_type)
-        count_step = struct.calcsize(count_fmt)
-        index_type = _ply_type(face_index_type)
-        index_step = struct.calcsize(endian + index_type)
-        faces = []
-        for _ in range(face_count):
-            count = struct.unpack(count_fmt, handle.read(count_step))[0]
-            data = handle.read(int(count) * index_step)
-            indices = struct.unpack(endian + index_type * int(count), data)
-            for tri_idx in range(1, int(count) - 1):
-                faces.append((indices[0], indices[tri_idx], indices[tri_idx + 1]))
-
-    return vertices[:, :3], np.asarray(faces, dtype=np.int64)
-
-
-def _ply_type(name: str) -> str:
-    try:
-        return PLY_SCALAR_TYPES[name]
-    except KeyError:
-        raise ValueError(f"unsupported PLY scalar type {name!r}") from None
-
-
 def _is_ground(mesh: Mesh) -> bool:
+    if "__" in mesh.material_id:
+        return mesh.material_id.partition("__")[0] in GROUND_MATERIALS
     haystack = f"{mesh.shape_id} {mesh.material_id} {mesh.path.name}".lower()
     return mesh.material_id in GROUND_MATERIALS or "ground" in haystack or "plane" in haystack
 
 
 def _is_building_roof(mesh: Mesh) -> bool:
-    return mesh.material_id in BUILDING_ROOF_MATERIALS
+    return mesh.material_id.partition("__")[0] in BUILDING_ROOF_MATERIALS
 
 
 def _is_ignored_occupancy(mesh: Mesh) -> bool:
-    return mesh.material_id in IGNORED_OCCUPANCY_MATERIALS
+    return mesh.material_id.partition("__")[0] in IGNORED_OCCUPANCY_MATERIALS
 
 
 def _optional_triangle_index(meshes) -> TriangleIndex | None:

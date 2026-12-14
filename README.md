@@ -1,11 +1,17 @@
-[![Paris demo comparing one SceneBaker call with manual setup in Blender](assets/scenebaker-vs-blender.jpg)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+<p align="center">
+  <img src="assets/scenebaker-title.svg" alt="SceneBaker" width="280"><br>
+  <em>A complete pythonic scene baker for Sionna ray-tracing</em>
+</p>
 
-# SceneBaker
+<p align="center">
+  <img src="https://img.shields.io/badge/CI_build-pass-238636" alt="CI build passed">
+  <img src="https://img.shields.io/badge/Ruff-pass-238636" alt="Ruff passed">
+  <img src="https://img.shields.io/badge/Sionna_RT-2.1.0%E2%80%932.2.1-0969da" alt="Sionna RT 2.1.0–2.2.1">
+</p>
 
-**From four coordinates to a Sionna RT scene in one Python call.**
-SceneBaker downloads OpenStreetMap data, builds 3D meshes, assigns radio
-materials, and loads the scene. To switch cities, change the bounds and
-rerun the same script. No Blender add-ons or manual XML edits are required.
+[![SceneBaker and Blender workflows side by side. Watch the Paris demo.](assets/scenebaker-vs-blender.jpg)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+
+## Quick start
 
 ```python
 import scenebaker
@@ -14,10 +20,13 @@ import scenebaker
 scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108)
 ```
 
-## Quick start
+This call downloads OpenStreetMap data and returns a `sionna.rt.Scene`
+with 3D meshes and radio materials.
 
-**Python 3.10+ · [Sionna RT 2.1.0–2.2.1](docs/usage.md#sionna-rt-compatibility).**
-The editable install includes Sionna RT and `rasterio` for WorldCover.
+## Installation
+
+Use **Python 3.10+**. The install command below includes **Sionna RT 2.1.0–2.2.1**
+(`sionna-rt`), `rasterio` for WorldCover, and the [builder dependencies](requirements.txt).
 
 ```bash
 git clone https://github.com/hslyu/sionna-scene-baker.git
@@ -25,33 +34,7 @@ cd sionna-scene-baker
 python -m pip install -e .
 ```
 
-Run the example above from any directory in the same environment.
-The call [downloads map data from Overpass](docs/usage.md#map-downloads-and-reuse)
-and returns a `sionna.rt.Scene`.
-The default scene uses flat ground. Add `terrain=True` for elevation or
-`worldcover="auto"` for land cover. You can combine both.
-
-<table>
-  <tr><th>Earlier version · OSM</th><th>OSM materials + WorldCover</th></tr>
-  <tr>
-    <td><img src="assets/jamsil-previous.jpg" alt="Seokchon Lake with uniform ground in the earlier version"></td>
-    <td><img src="assets/jamsil-worldcover.jpg" alt="Same view with dark asphalt, tree cover, grass and blue-green water"></td>
-  </tr>
-</table>
-
-*A wider view of Jamsil with the same camera and lighting. [Map credits](#map-data).*
-
-## How it works
-
-1. **Map to geometry.** SceneBaker projects the map into local meters, extrudes
-   buildings, and fits roads to the ground mesh with 1 cm of clearance.
-2. **Geometry to materials.** Each feature type has a default radio material.
-   OSM tags can refine walls, roofs, and roads. On flat ground, SceneBaker
-   merges adjacent WorldCover cells of the same class to reduce mesh size.
-   Radio properties are estimates.
-3. **Meshes to Sionna.** SceneBaker writes Mitsuba XML and binary PLY files,
-   then loads them with `merge_shapes=False`. Pass `out_dir="jamsil"` to keep
-   the files. Otherwise they are temporary.
+## Scene options
 
 | Option for `load_scene` | Effect |
 | --- | --- |
@@ -60,7 +43,16 @@ The default scene uses flat ground. Add `terrain=True` for elevation or
 | `worldcover="auto"` | Enable OSM materials and sample the ESA WorldCover 10 m map (experimental). |
 | `worldcover="map.tif"` | Read land cover from a local WorldCover raster. |
 
-## Query the scene
+```python
+import scenebaker
+
+scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108, terrain=True, osm_materials=True)
+```
+
+## Scene queries
+
+Use the `scene` from Quick start to query bounds, heights, and obstacles in
+local coordinates measured in meters.
 
 ```python
 x_min, x_max, y_min, y_max = scenebaker.bounds(scene)
@@ -69,32 +61,18 @@ roof_or_ground_z = scenebaker.height(scene, 0, 0, buildings=True)
 blocked = scenebaker.occupied(scene, 0, 0)
 ```
 
-The origin is the map center. Coordinates and heights are in meters.
+## XML/PLY export
 
-## Export XML and PLY only
-
-For a lightweight build without Sionna RT, run these commands from the
-repository root in a separate environment.
+To export scene files without installing Sionna RT, run these commands from
+the repository root.
 
 ```bash
 python -m pip install -r requirements.txt
 python build_sionna_scene.py 37.507 37.513 127.098 127.108 --out-dir data/jamsil
 ```
 
-See the [usage guide](docs/usage.md) for offline builds, Overpass errors,
-terrain settings, and material rules. Explore the [Python implementation](src/)
-or the [Blender reference tools](blender/).
-
-## Sionna RT compatibility
-
-| Tested `sionna-rt` releases | Result |
-| --- | --- |
-| **2.1.0, 2.2.0, 2.2.1** | **Supported.** Flat ground, terrain, OSM materials, and WorldCover all passed. |
-| 1.2.0–2.0.1 | Flat ground and terrain passed. Tagged asphalt fails to load with OSM materials or WorldCover. |
-| 1.0.0–1.1.0 | Scene loading failed on material colors. |
-
-The [test conditions and version list](docs/usage.md#sionna-rt-compatibility)
-cover all 12 stable standalone RT releases through 2.2.1.
+The command writes Mitsuba XML and its PLY meshes to `data/jamsil`.
+See the [usage guide](docs/usage.md) for offline builds.
 
 ## Map data
 
@@ -105,7 +83,7 @@ by ESA WorldCover consortium.
 
 ## Citation
 
-If you use SceneBaker in your research, please cite [the paper](https://arxiv.org/abs/2608.04546).
+If you use SceneBaker in your research, please cite [the paper](https://arxiv.org/abs/2608.04546)!
 
 ```bibtex
 @misc{lyu2026-scenebaker,

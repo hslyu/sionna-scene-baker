@@ -1,17 +1,26 @@
 # Usage Guide
 
-## Build a Scene
+## Installation
 
-`src` builds a Sionna-ready Mitsuba XML scene directly from OSM data. It
-does not require Blender, Blosm, or Mitsuba-Blender.
-
-Install the Python dependencies:
+Run the installer from the repository root in a fresh Python 3.10+ environment.
 
 ```bash
-python3 -m pip install -r requirements.txt
+python -m pip install -e .
 ```
 
-Load a scene directly from Python:
+This installs SceneBaker, Sionna RT 2.2.1, and Rasterio. The editable install
+points to this checkout, so keep it in place. Scripts and notebooks can import
+`scenebaker` from any folder when they use the same Python environment.
+
+For XML/PLY generation alone, run `python -m pip install -r requirements.txt`
+and use the CLI from the repository root. Add `python -m pip install rasterio`
+for WorldCover. The alternative `requirements-rt.txt` includes the builder
+dependencies and Sionna RT, but leaves out Rasterio and SceneBaker itself.
+
+If CPU rendering aborts during JIT compilation with an older LLVM, try LLVM 20.
+Set `DRJIT_LIBLLVM_PATH` to its shared library if multiple versions coexist.
+
+## Load a Scene
 
 ```python
 import scenebaker
@@ -24,20 +33,44 @@ scene = scenebaker.load_scene(
 
 `scenebaker.load_scene(...)` builds the Sionna-ready XML/PLY files internally
 and returns the result of `sionna.rt.load_scene(..., merge_shapes=False)`.
-Generated files are temporary unless `out_dir=Path("data/<place>")` is passed.
+Generated files are temporary unless you pass `out_dir="data/austin"`.
 
-Simple geometry queries are available on scenes loaded through `scenebaker`:
+Scenes loaded through `scenebaker` support these geometry queries.
 
 ```python
 x_min, x_max, y_min, y_max = scenebaker.bounds(scene)
+x, y = (x_min + x_max) / 2, (y_min + y_max) / 2
 ground_z = scenebaker.height(scene, x, y)
 top_z = scenebaker.height(scene, x, y, buildings=True)
 blocked = scenebaker.occupied(scene, x, y)
 ```
 
 `occupied(...)` ignores ground and vegetation surfaces, and returns `True`
-only when another surface is at least `2.0m` above the local ground. Pass
+only when another surface is at least 2 m above the local ground. Pass
 `height=...` to change that threshold.
+
+## Map downloads and reuse
+
+The first call uses the public Overpass API. If it returns HTTP 429 or 502,
+retry later or pass `overpass_url` (`--overpass-url` on the CLI) for another
+Overpass server. To keep a local copy, set `out_dir` on the first call.
+
+```python
+import scenebaker
+
+bbox = (37.5000, 37.5200, 127.0895, 127.1155)
+scene = scenebaker.load_scene(*bbox, out_dir="jamsil")
+scene = scenebaker.load_scene(
+    *bbox, out_dir="jamsil", reuse_osm=True, worldcover="auto"
+)
+```
+
+`reuse_osm=True` reads `jamsil/osm/map.osm` if present. Use the same bounds
+each time. A missing file triggers a download. The second call still reads
+WorldCover online. For offline use, supply a local raster or omit WorldCover,
+and leave terrain off unless the elevation tiles are already available.
+
+## Export from the Command Line
 
 Generate a flat scene directly from a latitude/longitude bounding box:
 
@@ -111,14 +144,22 @@ python3 -m src.cli build \
   adjust with `--vegetation-height`.
 - Optional SRTM `.hgt` / `.hgt.gz` terrain through `--terrain`.
 
-Without `--terrain`, `src` generates the same flat scene behavior as before:
-a four-vertex ground plane at `z = -0.8`. With `--terrain`, it downloads any
+A flat scene without WorldCover uses a four-vertex ground plane at
+`z = -0.8`. With `--terrain`, the builder downloads any
 missing terrain tiles under `--terrain-dir`, samples them, uses the resulting
 terrain as the ground mesh, and places roads, areas, water, vegetation, and
 building bases on that terrain. If a Blender-derived
 `meshes_sionna_terrain/terrain_ground.ply`
 reference is available next to the output mesh directory, the Python terrain is
 vertically aligned to that reference ground datum.
+
+Roads, including motorways and ramps, follow the exported ground triangles
+with 1 cm of clearance. This avoids coincident faces and adds triangles on
+slopes. Bridges and interchanges share a single layer. Use `road_z=0.3`
+(`--road-z 0.3`) to set a fixed height on flat ground or an offset from
+sampled terrain. The builder uses an explicit road width first, then 3.5 m
+per lane. Motorways and ramps default to 12 m and 6 m respectively.
+
 Terrain-mode vegetation and forest polygons are clipped to the OSM import
 bounds and draped over terrain with subdivided polygon triangles, so large OSM
 landuse polygons do not spill far outside the requested scene or disappear
@@ -135,6 +176,65 @@ lon0 = -97.73830
 
 Sionna sees only the generated local `(x, y, z)` coordinates, not the original
 latitude/longitude values.
+
+## Optional Map Materials
+
+By default the builder groups meshes by feature type. The following options
+work with `load_scene`, `build_scene_from_bbox`, `build_scene`, and the CLI.
+
+| Python | CLI | Effect |
+| --- | --- | --- |
+| `osm_materials=True` | `--osm-materials` | Use tags already present in the OSM data. |
+| `worldcover="auto"` | `--worldcover` | Also read public ESA WorldCover tiles. No API key is needed. |
+| `worldcover="map.tif"` | `--worldcover map.tif` | Use a single-band uint8 WorldCover raster in EPSG:4326. |
+
+Place the coordinates and optional `terrain` argument before `--worldcover`
+because it accepts an optional filename.
+
+```bash
+python build_sionna_scene.py 37.5000 37.5200 127.0895 127.1155 --out-dir data/jamsil --worldcover
+```
+
+### OSM material selection
+
+[Building tags](https://wiki.openstreetmap.org/wiki/Simple_3D_Buildings) and
+[surface tags](https://wiki.openstreetmap.org/wiki/Key:surface) take priority.
+Walls and roofs use separate material and color tags. When a material is
+missing, the [rules](../src/materials.py) check feature types and specific
+phrases in `name`, `name:*` and `official_name`. Unknown material values or
+conflicting name hints retain the default profile. Colors affect rendering
+only. Check [ITU frequency ranges](https://github.com/NVlabs/sionna-rt/blob/v2.2.1/src/sionna/rt/radio_materials/itu.py)
+before changing frequency, especially for ground types (1–10 GHz).
+
+### Land cover and mesh size
+
+ESA WorldCover 2021 v200 classifies land at about 10 m resolution. The
+builder samples each cell center and assigns a radio profile and color.
+Built-up ground uses concrete (`#898984`). Asphalt roads use `#37393B`
+even when OSM segments specify other colors. Default tree, grass, and
+water colors are `#385B42`, `#819760`, and `#438094`. Missing online tiles
+trigger a warning. Unclassified cells keep the default ground material.
+
+WorldCover targets 10 m spacing over the padded ground, capped at 384
+vertices per side. The terrain grid otherwise defaults to 96. Set
+`terrain_grid_size=N` or `--terrain-grid-size N` for an `(N-1)²` cell grid.
+Matching cells merge on flat ground. In the wider Jamsil example above,
+merging reduced the ground mesh from 156,800 triangles (two per cell) to
+11,822 while preserving the sampled boundaries. Sloped ground keeps the
+elevation grid.
+
+Use local bounds. The builder selects the shorter longitude span across
+the antimeridian. Terrain requires SRTM coverage.
+
+## Reference data
+
+Files under `data/` use Git LFS. New scenes need none of these files.
+The following commands fetch the reference data in an existing clone.
+
+```bash
+git lfs install
+git lfs pull
+```
 
 ## Optional Reference Baseline
 
@@ -175,59 +275,16 @@ This comparison is diagnostic. The Blender scene is a useful baseline for
 paper-facing comparisons and for finding missing topology, but OSM tags and the
 Python implementation are the source of truth for the repository workflow.
 
-## Test Loading and Rendering
+## Open the Export in Sionna RT
 
-Run in an environment with Sionna RT installed:
+Open the XML from a Python environment with the RT dependencies installed.
+Keep each XML beside the mesh folder it references.
 
-```bash
-python3 test/test_sionna_scene_render.py data/<place>/<place>_scenebaker_no_terrain.xml --no-preview --render python_scene_render.png
-```
+```python
+from sionna.rt import load_scene
 
-For the place-scoped UT scenes:
-
-```bash
-python3 test/test_sionna_scene_render.py data/ut/ut_scenebaker_no_terrain.xml --no-preview --render ut_python_scene_render.png
-python3 test/test_sionna_scene_render.py data/ut/ut_scenebaker_terrain.xml --no-preview --render ut_python_scene_terrain_render.png
-```
-
-Use interactive preview when a display is available:
-
-```bash
-python3 test/test_sionna_scene_render.py data/<place>/<place>_scenebaker_no_terrain.xml
-```
-
-## Test Propagation
-
-Run on a generated scene:
-
-```bash
-python3 test/test_sionna_scene_propagation.py data/<place>/<place>_scenebaker_no_terrain.xml
-```
-
-The default transmitter and receiver are placed inside the generated scene
-footprint:
-
-- TX: `[-120.0, 120.0, 25.0]`
-- RX: `[120.0, 120.0, 1.5]`
-
-The script computes line-of-sight, specular reflection, and refraction paths,
-prints delay/gain summaries, and writes `sionna_scene_paths.png`.
-
-For the place-scoped UT scenes:
-
-```bash
-python3 test/test_sionna_scene_propagation.py data/ut/ut_scenebaker_no_terrain.xml --render ut_python_scene_paths.png
-python3 test/test_sionna_scene_propagation.py data/ut/ut_scenebaker_terrain.xml --render ut_python_scene_terrain_paths.png
-```
-
-For optional randomized reference-vs-candidate propagation checks:
-
-```bash
-python3 test/compare_random_propagation.py \
-  data/ut/ut_blender_no_terrain.xml \
-  data/ut/ut_scenebaker_no_terrain.xml \
-  --pairs 25 \
-  --seed 11
+scene = load_scene("data/ut/ut_scenebaker_no_terrain.xml", merge_shapes=False)
+print(len(scene.objects))
 ```
 
 ## Blender Reference Preparation

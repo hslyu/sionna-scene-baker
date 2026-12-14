@@ -80,8 +80,5 @@ Then convert the exported reference scene for Sionna RT from the repository root
 python3 blender/convert_scene_for_sionna.py data/untitled.xml data/sionna_scene.xml
 ```
 
-Smoke-test the converted reference scene:
-
-```bash
-python3 test/test_sionna_scene_render.py data/sionna_scene.xml --no-preview
-```
+Open the converted XML in Sionna RT using the
+[scene loading example](../docs/usage.md#open-the-export-in-sionna-rt).

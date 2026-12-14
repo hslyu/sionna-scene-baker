@@ -23,12 +23,15 @@ def download_osm(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     bbox = f"{south},{west},{north},{east}"
+    # Only expand relations the geometry builder can use. A single bus route
+    # otherwise brings in every way along its entire length.
+    feature_keys = "building|building:part|natural|water|leisure|landuse|highway"
     query = f"""
 [out:xml][timeout:{timeout}];
 (
   node({bbox});
   way({bbox});
-  relation({bbox});
+  relation[~"^({feature_keys})$"~"."]({bbox});
 );
 (._;>;);
 out body;
@@ -42,6 +45,10 @@ out body;
     response.raise_for_status()
 
     root = ET.fromstring(response.content)
+    if root.tag != "osm":
+        raise ValueError(f"Expected OSM data from {overpass_url}, got <{root.tag}>")
+    if root.find("remark") is not None:
+        raise RuntimeError(f"Overpass returned incomplete data: {root.findtext('remark')}")
     bounds = root.find("bounds")
     if bounds is None:
         bounds = ET.Element("bounds")

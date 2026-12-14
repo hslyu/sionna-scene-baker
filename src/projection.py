@@ -33,7 +33,19 @@ class LocalProjection:
         d = y / (self.scale * self.radius) + self._lat0_rad
         lat = math.asin(math.sin(d) / math.cosh(x_scaled))
         lon_delta = math.atan2(math.sinh(x_scaled), math.cos(d))
-        return math.degrees(lat), self.lon0 + math.degrees(lon_delta)
+        lon = self.lon0 + math.degrees(lon_delta)
+        if not -180 <= lon < 180:
+            lon = (lon + 180) % 360 - 180
+        return math.degrees(lat), lon
+
+
+def longitude_bounds(longitudes: list[float]) -> tuple[float, float]:
+    """Use the local arc. West > east denotes an antimeridian crossing."""
+    west, east = min(longitudes), max(longitudes)
+    if east - west > 180:
+        west = min(lon for lon in longitudes if lon >= 0)
+        east = max(lon for lon in longitudes if lon < 0)
+    return west, east
 
 
 def projection_from_bounds(
@@ -42,4 +54,7 @@ def projection_from_bounds(
     north: float,
     east: float,
 ) -> LocalProjection:
+    west, east = longitude_bounds([west, east])
+    if east < west:
+        east += 360
     return LocalProjection(lat0=(south + north) * 0.5, lon0=(west + east) * 0.5)

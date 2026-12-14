@@ -11,7 +11,7 @@ from pathlib import Path
 
 import requests
 
-from .projection import LocalProjection
+from .projection import LocalProjection, longitude_bounds
 
 
 DEFAULT_HGT_URL_TEMPLATE = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{lat_dir}/{tile}.hgt.gz"
@@ -78,9 +78,9 @@ def required_hgt_tile_names(
         margin_m=margin_m,
     )
     return [
-        hgt_tile_name(lat_min, lon_min)
+        hgt_tile_name(lat_min, (lon_min + 180) % 360 - 180)
         for lat_min in tile_floor_range(south, north)
-        for lon_min in tile_floor_range(west, east)
+        for lon_min in tile_floor_range(west, east if east >= west else east + 360)
     ]
 
 
@@ -110,13 +110,14 @@ def terrain_bounds_with_margin(
     ]
     lats = [south, north, *(lat for lat, _ in corners)]
     lons = [west, east, *(lon for _, lon in corners)]
-    return min(lats), min(lons), max(lats), max(lons)
+    west, east = longitude_bounds(lons)
+    return min(lats), west, max(lats), east
 
 
 def tile_floor_range(start: float, stop: float) -> range:
     first = math.floor(start)
     last = math.floor(stop)
-    if stop > start and math.isclose(stop, float(last), abs_tol=1e-12):
+    if stop > start and math.isclose(stop, float(last), rel_tol=0.0, abs_tol=1e-12):
         last -= 1
     return range(first, last + 1)
 
@@ -196,15 +197,16 @@ class TerrainModel:
         center_lat: float,
         center_lon: float,
     ) -> "TerrainModel":
-        tiles = [HgtTile.read(tile) for tile in sorted(path.glob("*.hgt*"))]
+        tiles = [HgtTile.read(tile) for tile in sorted([*path.glob("*.hgt"), *path.glob("*.hgt.gz")])]
         if not tiles:
             raise FileNotFoundError(f"No .hgt or .hgt.gz files found in {path}")
         return cls(tiles, projection, 0.0)
 
     def elevation(self, lat: float, lon: float) -> float:
         for tile in self.tiles:
-            if tile.contains(lat, lon):
-                return tile.elevation(lat, lon)
+            tile_lon = 180.0 if lon == -180.0 and tile.lon_min == 179 else lon
+            if tile.contains(lat, tile_lon):
+                return tile.elevation(lat, tile_lon)
         raise ValueError(f"No terrain tile covers lat={lat}, lon={lon}")
 
     def elevation_xy(self, x: float, y: float) -> float:

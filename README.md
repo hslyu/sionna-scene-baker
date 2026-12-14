@@ -1,8 +1,22 @@
 # SceneBaker
 
-**Load a Sionna RT scene from a latitude/longitude box in one Python call.**
-SceneBaker turns OpenStreetMap buildings, roads, water, and vegetation into
-3D meshes with radio materials. No Blender setup is required.
+**From four coordinates to a Sionna RT scene in one Python call.**
+SceneBaker downloads OpenStreetMap data, builds 3D meshes, assigns radio
+materials, and loads the scene. To switch cities, change the bounds and
+rerun the same script. No Blender add-ons or manual XML edits are required.
+
+```python
+import scenebaker
+
+# Jamsil, Seoul (south, north, west, east in degrees)
+scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108)
+```
+
+[![Paris demo comparing one SceneBaker call with manual setup in Blender](assets/scenebaker-vs-blender.jpg)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+
+[Watch the Paris comparison (22 s)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+· [Paris notebook preview (GIF)](assets/scenebaker-paris.gif)
+· [Supported versions](#sionna-rt-compatibility)
 
 ## Quick start
 
@@ -15,15 +29,7 @@ cd sionna-scene-baker
 python -m pip install -e .
 ```
 
-Run this from any directory in the same environment.
-
-```python
-import scenebaker
-
-# Jamsil, Seoul (south, north, west, east in degrees)
-scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108)
-```
-
+Run the example above from any directory in the same environment.
 The call [downloads map data from Overpass](docs/usage.md#map-downloads-and-reuse)
 and returns a `sionna.rt.Scene`.
 The default scene uses flat ground. Add `terrain=True` for elevation or

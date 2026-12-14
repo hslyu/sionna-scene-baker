@@ -1,3 +1,9 @@
+[![Paris demo comparing one SceneBaker call with manual setup in Blender](assets/scenebaker-vs-blender.jpg)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+
+[Watch the Paris comparison (22 s)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
+· [Paris notebook preview (GIF)](assets/scenebaker-paris.gif)
+· [Supported versions](#sionna-rt-compatibility)
+
 # SceneBaker
 
 **From four coordinates to a Sionna RT scene in one Python call.**
@@ -11,12 +17,6 @@ import scenebaker
 # Jamsil, Seoul (south, north, west, east in degrees)
 scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108)
 ```
-
-[![Paris demo comparing one SceneBaker call with manual setup in Blender](assets/scenebaker-vs-blender.jpg)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
-
-[Watch the Paris comparison (22 s)](https://hslyu.github.io/assets/videos/scenebaker-linkedin.mp4)
-· [Paris notebook preview (GIF)](assets/scenebaker-paris.gif)
-· [Supported versions](#sionna-rt-compatibility)
 
 ## Quick start
 

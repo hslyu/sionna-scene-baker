@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scenebaker"
+version = "0.1.0"
+description = "Build Sionna RT scenes from OpenStreetMap bounding boxes."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "numpy",
+    "requests",
+    "mapbox-earcut",
+    "shapely",
+    "sionna-rt==2.2.1",
+    "rasterio",
+]
+
+# Keep the source-tree CLI available without installing a top-level 'src' package.
+[tool.setuptools]
+packages = ["scenebaker"]
+package-dir = {scenebaker = "src"}

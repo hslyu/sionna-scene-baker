@@ -23,6 +23,14 @@ scene = scenebaker.load_scene(37.507, 37.513, 127.098, 127.108)
 This call downloads OpenStreetMap data and returns a `sionna.rt.Scene`
 with 3D meshes and radio materials.
 
+<table>
+  <tr><th>OSM with uniform ground</th><th>OSM materials + WorldCover</th></tr>
+  <tr>
+    <td><img src="assets/jamsil-previous.jpg" alt="Seokchon Lake with uniform ground in the earlier version"></td>
+    <td><img src="assets/jamsil-worldcover.jpg" alt="Seokchon Lake with asphalt, trees, grass, and water"></td>
+  </tr>
+</table>
+
 ## Installation
 
 Use **Python 3.10+**. The install command below includes **Sionna RT 2.1.0–2.2.1**
